@@ -1,10 +1,12 @@
 package com.amazonaws.eks.tpcds
 
+import com.databricks.spark.sql.perf.Query
 import com.databricks.spark.sql.perf.tpcds.{TPCDS, TPCDSTables}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.functions.col
 import org.apache.log4j.{Level, LogManager}
+import org.apache.spark.sql.functions.{call_udf, col, count_distinct, explode, hex, lit, max, min, percentile_approx, when}
 import scala.util.Try
 
 object BenchmarkSQL {
@@ -18,11 +20,12 @@ object BenchmarkSQL {
     val optimizeQueries = Try(args(6).toBoolean).getOrElse(false)
     val filterQueries = Try(args(7).toString).getOrElse("")
     val onlyWarn = Try(args(8).toBoolean).getOrElse(false)
+    val checkResult = Try(args(9).toBoolean).toOption.filter(identity) // Some(true) or None
 
     val databaseName = "tpcds_db"
     val timeout = 24*60*60
 
-    println(s"DATA DIR is $tpcdsDataDir")
+    println(s"DATA DIR is $tpcdsDataDir $checkResult")
 
     val spark = SparkSession
       .builder
@@ -64,9 +67,17 @@ object BenchmarkSQL {
       case _ => tpcds.tpcds2_4Queries.filter(q => query_filter.contains(q.name))
     }
 
+    // apply checkResult mode to queries
+    val queries = {
+      filtered_queries.map {
+        case q: Query => checkResult.map(_ => q.checkResult).getOrElse(q)
+        case b => b
+      }
+    }
+
     // Start experiment
     val experiment = tpcds.runExperiment(
-      filtered_queries,
+      queries,
       iterations = iterations,
       resultLocation = resultLocation,
       forkThread = true)
@@ -84,13 +95,25 @@ object BenchmarkSQL {
       .withColumn("result", explode(col("results")))
       .withColumn("executionSeconds", col("result.executionTime")/1000)
       .withColumn("queryName", col("result.name"))
-    result.select("iteration", "queryName", "executionSeconds").show()
+      .withColumn("resultHash", hex(col("result.result")))
+    val optionalResultHashColumn = checkResult.map(_ => "resultHash" :: Nil).getOrElse(Nil)
+    val resultColumns = Seq("iteration", "queryName", "executionSeconds") ++ optionalResultHashColumn
+    result.select(resultColumns.head, resultColumns.tail:_*).show()
     println(s"Final results at $resultPath")
 
+    // add result hash aggregate if checkResult == true
+    val resultHashAgg = when(count_distinct(col("resultHash")) === 1,
+      call_udf("first_value", col("resultHash").cast("string"))
+    ).otherwise(lit("HASH MISMATCH")).as("resultHash")
+    val optionalResultHashAgg = checkResult.map(_ => resultHashAgg :: Nil).getOrElse(Nil)
+
+    val aggResultColumns = Seq(
+      percentile_approx(col("executionSeconds").cast("long"), lit(0.5), lit(1000000)).as('medianRuntimeSeconds),
+      min(col("executionSeconds").cast("long")).as('minRuntimeSeconds),
+      max(col("executionSeconds").cast("long")).as('maxRuntimeSeconds)
+    ) ++ optionalResultHashAgg
     val aggResults = result.groupBy("queryName").agg(
-      callUDF("percentile", col("executionSeconds").cast("long"), lit(0.5)).as('medianRuntimeSeconds),
-      callUDF("min", col("executionSeconds").cast("long")).as('minRuntimeSeconds),
-      callUDF("max", col("executionSeconds").cast("long")).as('maxRuntimeSeconds)
+      aggResultColumns.head, aggResultColumns.tail:_*
     ).orderBy(col("queryName"))
     aggResults.repartition(1).write.csv(s"$resultPath/summary.csv")
     aggResults.show(105)
